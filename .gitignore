@@ -8,3 +8,4 @@ node_modules/
 
 prog_*
 !prog_*.c
+pcap_files/

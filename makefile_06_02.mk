@@ -1,14 +1,17 @@
 # Сборка prog_06_02:   make -f makefile_06_02.mk
 # Очистка:           make -f makefile_06_02.mk clean
+#
+# Нужны заголовки и библиотека OpenSSL:  sudo apt install libssl-dev
 
 CC      = gcc
 CFLAGS  = -Wall -Wextra -O2 -g
+LDLIBS  = -lcrypto
 TARGET  = prog_06_02
 
 all: $(TARGET)
 
 $(TARGET): $(TARGET).c
-	$(CC) $(CFLAGS) -o $@ $<
+	$(CC) $(CFLAGS) -o $@ $< $(LDLIBS)
 
 clean:
 	rm -f $(TARGET)
