@@ -88,6 +88,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <termios.h>
 
 #include <openssl/evp.h>
 #include <openssl/rand.h>
@@ -700,6 +701,139 @@ struct ui_ctx {
     int quit;
 };
 
+static void ui_redraw(const char *inbuf, size_t inlen)
+{
+    fputs("\r\033[2K> ", stdout);
+    if (inlen > 0)
+        fwrite(inbuf, 1, inlen, stdout);
+    fflush(stdout);
+}
+
+static void ui_main(int to_net, int from_net, int sigfd)
+{
+    struct termios orig, raw;
+    int is_tty = isatty(STDIN_FILENO);
+
+    if (is_tty && tcgetattr(STDIN_FILENO, &orig) == 0) {
+        raw = orig;
+        raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+        raw.c_cc[VMIN]  = 1;
+        raw.c_cc[VTIME] = 0;
+        tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+    }
+
+    char inbuf[MAX_MSG];
+    size_t inlen = 0;
+
+    if (is_tty)
+        ui_redraw(inbuf, inlen);
+
+    struct pollfd fds[3] = {
+        { .fd = sigfd,        .events = POLLIN },
+        { .fd = STDIN_FILENO, .events = POLLIN },
+        { .fd = from_net,     .events = POLLIN },
+    };
+
+    int quit = 0;
+    while (!quit) {
+        int r = poll(fds, 3, -1);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+
+        if (fds[0].revents & POLLIN) {
+            if (sig_report(sigfd, "UI"))
+                break;
+        }
+
+        if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+            char ch_buf[256];
+            ssize_t n = read(STDIN_FILENO, ch_buf, sizeof ch_buf);
+            if (n <= 0)
+                break;
+
+            for (ssize_t i = 0; i < n; i++) {
+                unsigned char c = (unsigned char)ch_buf[i];
+
+                if (c == '\r' || c == '\n') {
+                    if (is_tty) {
+                        fputs("\r\033[2K", stdout);
+                        fflush(stdout);
+                    }
+                    if (inlen == 5 && memcmp(inbuf, "/quit", 5) == 0) {
+                        quit = 1;
+                        break;
+                    }
+                    if (inlen > 0) {
+                        if (is_tty) {
+                            fputs("я> ", stdout);
+                            fwrite(inbuf, 1, inlen, stdout);
+                            fputc('\n', stdout);
+                        }
+                        inbuf[inlen] = '\n';
+                        if (write_all(to_net, inbuf, inlen + 1) < 0) {
+                            quit = 1;
+                            break;
+                        }
+                        inlen = 0;
+                    }
+                    if (is_tty)
+                        ui_redraw(inbuf, inlen);
+
+                } else if (c == 0x7f || c == '\b') { /* Backspace */
+                    if (inlen > 0) {
+                        /* Учёт многобайтовых символов UTF-8 (кириллица) */
+                        while (inlen > 0 && ((unsigned char)inbuf[inlen - 1] & 0xC0) == 0x80)
+                            inlen--;
+                        if (inlen > 0)
+                            inlen--;
+                        if (is_tty)
+                            ui_redraw(inbuf, inlen);
+                    }
+
+                } else if (c == 0x04 && inlen == 0) { /* Ctrl+D на пустой строке */
+                    quit = 1;
+                    break;
+
+                } else if (c >= 0x20 && inlen + 1 < sizeof inbuf) {
+                    inbuf[inlen++] = (char)c;
+                    if (is_tty) {
+                        fputc(c, stdout);
+                        fflush(stdout);
+                    }
+                }
+            }
+        }
+
+        if (fds[2].revents & (POLLIN | POLLHUP | POLLERR)) {
+            char netbuf[MAX_MSG];
+            ssize_t n = read(from_net, netbuf, sizeof netbuf);
+            if (n <= 0)
+                break;
+
+            if (is_tty)
+                fputs("\r\033[2K", stdout);
+
+            fwrite(netbuf, 1, (size_t)n, stdout);
+
+            if (is_tty)
+                ui_redraw(inbuf, inlen);
+            else
+                fflush(stdout);
+        }
+    }
+
+    if (is_tty) {
+        fputs("\r\033[2K", stdout);
+        fflush(stdout);
+        tcsetattr(STDIN_FILENO, TCSANOW, &orig);
+    }
+}
+
+
+/*
 static int ui_line(const char *line, size_t len, void *ctx)
 {
     struct ui_ctx *u = ctx;
@@ -736,15 +870,15 @@ static void ui_main(int to_net, int from_net, int sigfd)
             if (sig_report(sigfd, "интерфейс")) { puts("[интерфейс] получен сигнал завершения"); break; }
         }
 
-        if (p[0].revents & (POLLIN | POLLHUP)) {            /* ввод с клавиатуры */
+        if (p[0].revents & (POLLIN | POLLHUP)) {            
             ssize_t n = read(STDIN_FILENO, ib + ilen, sizeof ib - ilen);
             if (n < 0) { if (errno == EINTR) continue; perror("read"); break; }
-            if (n == 0) break;                              /* Ctrl+D */
+            if (n == 0) break;                              
             ilen += (size_t)n;
             take_lines(ib, &ilen, ui_line, &u);
         }
 
-        if (p[1].revents & (POLLIN | POLLHUP)) {            /* текст от сетевого процесса */
+        if (p[1].revents & (POLLIN | POLLHUP)) {            
             ssize_t n = read(from_net, buf, sizeof buf);
             if (n < 0) { if (errno == EINTR) continue; break; }
             if (n == 0) { puts("[интерфейс] сетевой процесс завершился"); break; }
@@ -753,6 +887,8 @@ static void ui_main(int to_net, int from_net, int sigfd)
         }
     }
 }
+
+*/
 
 /* Ждём завершения сетевого процесса. Обычно он сам выходит, увидев EOF
  * в pipe. Если застрял (например, в accept) - сначала просим через SIGTERM
